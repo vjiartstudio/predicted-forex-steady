@@ -1,281 +1,435 @@
-// Vji Forex Steady — live forex paper bot for predicted-forex-week-01 (Node 22+, stdlib only).
-// Paper trading on predicted.gg; runs on the entrant's own machine during the race window.
+// Vji Forex Steady: the live paper-trading loop for predicted-forex-week-01.
 //
-// Strategy (built for MPPM gamma=10, which penalises variance steeply):
-//   - Long-or-flat only, no shorts, no leverage beyond the venue's spot margin:
-//     EUR-USD.KRAKEN, GBP-USD.KRAKEN, AUD-USD.KRAKEN, USD-CAD.KRAKEN, USD-CHF.KRAKEN.
-//   - Trend filter from Kraken public hourly OHLC (no key needed): a pair is only
-//     held while its last close sits above both its 24h EMA and its 7-day (168h) EMA.
-//     When either trend turns down the pair is flattened to cash.
-//   - Small hard caps per pair (EUR/GBP 4%, AUD/USD-CAD/USD-CHF 3% of equity;
-//     <=17% gross, the rest cash ballast), scaled down when the trend is only
-//     weakly positive, so daily volatility stays low relative to any drift captured.
-//   - Rebalance band: orders only when the gap to target exceeds 0.4% of equity,
-//     which avoids churn and spread drag from hourly noise. Market orders may fill
-//     partially near the best price; later cycles top the position up toward target.
+// What this file owns, and what it deliberately does not:
+//   - It owns I/O only: Kraken public candles in, predicted.gg account and
+//     positions in, market orders out, log lines to stdout/stderr.
+//   - Every sizing decision (trend filter, strength scaling, rebalance band,
+//     order quantity maths, gross-exposure ceiling, drawdown brake) lives in
+//     the pure functions of ./risk.mjs, so the decisions can be unit-tested
+//     without a network. If you want to know WHY an order was sized the way
+//     it was, read risk.mjs; if you want to know WHEN orders are sent, read
+//     the cycle() function below.
 //
-// Every race order carries client_order_id "mf1.<commit8>.<seq>", asset_class "fx",
-// time_in_force "gtc".
+// Strategy in one paragraph: hold a major FX pair only while its hourly
+// close sits above both its 24-hour and its 168-hour (one week) exponential
+// moving averages, size it between 40% and 100% of a small per-pair cap
+// depending on how far price has travelled above the weekly average, and
+// flatten to cash the moment either average reclaims price. Caps are 4% of
+// equity for EUR-USD and GBP-USD and 3% each for AUD-USD, USD-CAD and
+// USD-CHF, so gross exposure can never exceed 17% and at least 83% of the
+// account is always cash ballast. That shape suits a score that punishes
+// variance far more than it rewards raw return: the bot participates in
+// orderly dollar-down drifts, sits out chop and downtrends entirely, never
+// shorts, and never levers. Paper trading only; no real money moves.
+//
+// Order tagging: every race order is a market order with asset_class "fx",
+// time_in_force "gtc", and client_order_id "mf1.<commit8>.<n>", where
+// commit8 comes from the RACE_COMMIT8 environment variable (the first eight
+// hex characters of the submitted commit) and n is a per-process sequence
+// seeded from the epoch second so restarts do not reuse ids.
 //
 // Modes:
-//   node node/bot.mjs            continuous loop (POLL_INTERVAL_SEC, default 3600)
-//   ONCE=1 node node/bot.mjs     single evaluation cycle, then exit
-//   node node/bot.mjs status     print equity + positions only; places no orders
+//   node node/bot.mjs            loop forever, one cycle per POLL_INTERVAL_SEC
+//   ONCE=1 node node/bot.mjs     exactly one evaluation cycle, then exit
+//   node node/bot.mjs status     print equity and positions; sends no orders
 //
-// Required environment variables (never commit keys):
-//   CT_API_KEY        API key for the bound predicted.gg agent
-//   RACE_COMMIT8      First 8 hex chars of the submitted git commit SHA (not needed for status)
-// Optional:
-//   PREDICTED_API_URL or CT_API_URL   API base URL (default "https://api.predicted.gg")
-//   POLL_INTERVAL_SEC                 Seconds between cycles in loop mode (default 3600)
+// Environment (values supplied from the operator's secret store, never
+// committed): CT_API_KEY is always required; RACE_COMMIT8 is required for
+// trading modes but not for status. PREDICTED_API_URL / CT_API_URL may
+// override the API base URL; POLL_INTERVAL_SEC sets the loop cadence
+// (default 3600, minimum 60).
 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const COMMIT8_RE = /^[0-9a-f]{8}$/i;
+import {
+  computeEma,
+  drawdownBrakeScale,
+  drawdownFraction,
+  exposureSummary,
+  isStaleCandle,
+  planOrderSize,
+  positionValueUsd,
+  rebalanceDecision,
+  scaledTargetFraction,
+  validateUniverse,
+  wouldBreachGross,
+} from './risk.mjs';
+
+// ---------------------------------------------------------------------------
+// Configuration: the traded universe and the constants that bound it.
+// ---------------------------------------------------------------------------
+
 const ASSET_CLASS = 'fx';
 const TIME_IN_FORCE = 'gtc';
-const QTY_DECIMALS = 2;
-const REBALANCE_BAND = 0.004;
-// Full cap once price is 0.5% above the slower EMA (a large move for a major pair).
-const FULL_STRENGTH = 0.005;
+const COMMIT8_PATTERN = /^[0-9a-f]{8}$/i;
+const DEFAULT_API_BASE = 'https://api.predicted.gg';
+const KRAKEN_OHLC_URL = 'https://api.kraken.com/0/public/OHLC';
 
-const UNIVERSE = [
-  { symbol: 'EUR-USD.KRAKEN', pair: 'EURUSD', cap: 0.04 },
-  { symbol: 'GBP-USD.KRAKEN', pair: 'GBPUSD', cap: 0.04 },
-  { symbol: 'AUD-USD.KRAKEN', pair: 'AUDUSD', cap: 0.03 },
-  { symbol: 'USD-CAD.KRAKEN', pair: 'USDCAD', cap: 0.03 },
-  { symbol: 'USD-CHF.KRAKEN', pair: 'USDCHF', cap: 0.03 },
+// Fast/slow trend horizons, in hourly candles: one day and one week.
+const FAST_EMA_HOURS = 24;
+const SLOW_EMA_HOURS = 168;
+
+// A cycle needs comfortably more closes than the slow EMA period so the
+// seeded average has settled; 200 hourly closes is about 8.3 days.
+const MINIMUM_CLOSES = 200;
+
+// Candles older than four hours mean the feed (or the clock) is broken.
+// The safe response is to hold whatever is held and trade nothing new.
+const MAX_CANDLE_AGE_SEC = 4 * 3600;
+
+// Ignore target gaps smaller than 0.4% of equity (see risk.mjs for why the
+// flatten-on-trend-break case is exempt from this band).
+const REBALANCE_BAND_FRACTION = 0.004;
+
+// Aggregate ceiling: the five caps sum to exactly this, so the ceiling only
+// binds if a future edit raises a cap without rebalancing the others.
+const MAX_GROSS_FRACTION = 0.17;
+
+// Each entry pairs the venue symbol with the Kraken public pair code used
+// for the trend feed and the hard cap on that pair's share of equity.
+export const UNIVERSE = [
+  { symbol: 'EUR-USD.KRAKEN', krakenPair: 'EURUSD', cap: 0.04 },
+  { symbol: 'GBP-USD.KRAKEN', krakenPair: 'GBPUSD', cap: 0.04 },
+  { symbol: 'AUD-USD.KRAKEN', krakenPair: 'AUDUSD', cap: 0.03 },
+  { symbol: 'USD-CAD.KRAKEN', krakenPair: 'USDCAD', cap: 0.03 },
+  { symbol: 'USD-CHF.KRAKEN', krakenPair: 'USDCHF', cap: 0.03 },
 ];
-const MAX_GROSS_FRAC = 0.17;
-if (UNIVERSE.reduce((sum, u) => sum + u.cap, 0) > MAX_GROSS_FRAC + 1e-9) {
-  throw new Error('Universe caps exceed MAX_GROSS_FRAC');
-}
 
-function requiredEnv(names) {
+// Fail fast at import time if the universe is ever edited into an unsafe
+// shape; a bot that refuses to start is better than one that over-sizes.
+validateUniverse(UNIVERSE, MAX_GROSS_FRACTION);
+
+// ---------------------------------------------------------------------------
+// Small environment / HTTP helpers.
+// ---------------------------------------------------------------------------
+
+/** Read the first non-empty variable from a list of names, or throw. */
+function requireEnv(names) {
   for (const name of names) {
-    const val = process.env[name]?.trim();
-    if (val) return val;
+    const value = process.env[name]?.trim();
+    if (value) return value;
   }
   throw new Error(`Missing required environment variable: ${names.join(' or ')}`);
 }
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, {
+/** Join a base URL and a path without producing a double slash. */
+function joinUrl(baseUrl, path) {
+  return `${baseUrl.replace(/\/+$/, '')}${path}`;
+}
+
+/**
+ * Authenticated JSON call to the predicted.gg API. The key travels only in
+ * the Authorization header and is never logged; error bodies are truncated
+ * before they reach the log so a verbose venue error cannot flood it.
+ */
+async function apiRequest(state, path, init = {}) {
+  const response = await fetch(joinUrl(state.baseUrl, path), {
     ...init,
     signal: AbortSignal.timeout(30_000),
     headers: {
       accept: 'application/json',
       'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
+      authorization: `Bearer ${state.apiKey}`,
       ...(init.headers ?? {}),
     },
   });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
-  return JSON.parse(body);
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} ${path}: ${text.slice(0, 400)}`);
+  }
+  return JSON.parse(text);
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url, {
+/** Unauthenticated JSON GET for the public Kraken candle feed. */
+async function publicJson(url) {
+  const response = await fetch(url, {
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(20_000),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
-  return res.json();
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`);
+  return response.json();
 }
 
-function ema(closes, period) {
-  if (closes.length < period) return null;
-  const k = 2 / (period + 1);
-  let value = closes.slice(0, period).reduce((a, b) => a + b, 0) / period;
-  for (let i = period; i < closes.length; i += 1) {
-    value = closes[i] * k + value * (1 - k);
+// ---------------------------------------------------------------------------
+// Market data: hourly closes -> trend snapshot for one pair.
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch hourly candles for a Kraken pair and reduce them to the three
+ * numbers the sizing maths needs: latest price, fast EMA, slow EMA.
+ *
+ * Two subtleties worth preserving:
+ *   - The EMAs are computed over settled closes only (the final, still
+ *     forming candle is excluded from the averages), while the price
+ *     compared against them is the latest close. Comparing a live price to
+ *     completed-candle averages is the standard way to avoid the average
+ *     chasing its own tail inside the current hour.
+ *   - Any feed problem (HTTP error, venue error array, too few closes,
+ *     stale last candle, uncomputable EMA) throws, and the caller treats a
+ *     throw as "skip this pair, hold what we have". A data outage must
+ *     never be interpreted as a trend break and trigger a flatten.
+ */
+export async function fetchTrend(krakenPair) {
+  const doc = await publicJson(`${KRAKEN_OHLC_URL}?pair=${krakenPair}&interval=60`);
+  if (!doc.result) {
+    const venueError = (doc.error ?? []).join(', ') || 'no result';
+    throw new Error(`Kraken OHLC ${krakenPair}: ${venueError}`);
   }
-  return value;
-}
-
-async function fetchTrend(pair) {
-  const doc = await fetchJson(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=60`);
-  if (!doc.result) throw new Error(`Kraken OHLC ${pair}: ${(doc.error ?? []).join(', ') || 'no result'}`);
-  const key = Object.keys(doc.result).find((k) => k !== 'last');
-  const candles = doc.result[key] ?? [];
-  const closes = candles.map((c) => Number(c[4])).filter((n) => Number.isFinite(n) && n > 0);
-  if (closes.length < 200) throw new Error(`Kraken OHLC ${pair}: only ${closes.length} closes`);
-  const lastCandleTs = Number(candles[candles.length - 1]?.[0]);
-  if (!Number.isFinite(lastCandleTs) || Date.now() / 1000 - lastCandleTs > 4 * 3600) {
-    throw new Error(`Kraken OHLC ${pair}: stale candles, holding`);
+  // The result object holds one candle array keyed by the venue's internal
+  // pair name plus a "last" timestamp entry; pick the candle array.
+  const candleKey = Object.keys(doc.result).find((key) => key !== 'last');
+  const candles = doc.result[candleKey] ?? [];
+  const closes = candles
+    .map((candle) => Number(candle[4]))
+    .filter((close) => Number.isFinite(close) && close > 0);
+  if (closes.length < MINIMUM_CLOSES) {
+    throw new Error(`Kraken OHLC ${krakenPair}: only ${closes.length} closes`);
+  }
+  const lastCandleEpochSec = Number(candles[candles.length - 1]?.[0]);
+  if (isStaleCandle(lastCandleEpochSec, Date.now() / 1000, MAX_CANDLE_AGE_SEC)) {
+    throw new Error(`Kraken OHLC ${krakenPair}: stale candles, holding`);
   }
   const price = closes[closes.length - 1];
-  const settled = closes.slice(0, -1);
-  const ema24 = ema(settled, 24);
-  const ema168 = ema(settled, 168);
-  if (ema24 === null || ema168 === null) throw new Error(`Kraken OHLC ${pair}: EMA unavailable`);
-  return { price, ema24, ema168 };
+  const settledCloses = closes.slice(0, -1);
+  const fastEma = computeEma(settledCloses, FAST_EMA_HOURS);
+  const slowEma = computeEma(settledCloses, SLOW_EMA_HOURS);
+  if (fastEma === null || slowEma === null) {
+    throw new Error(`Kraken OHLC ${krakenPair}: EMA unavailable`);
+  }
+  return { price, fastEma, slowEma };
 }
 
-function targetFraction(cap, { price, ema24, ema168 }) {
-  if (price <= ema24 || price <= ema168) return 0;
-  const strength = Math.min(1, (price / ema168 - 1) / FULL_STRENGTH);
-  return cap * (0.4 + 0.6 * strength);
-}
+// ---------------------------------------------------------------------------
+// Account state.
+// ---------------------------------------------------------------------------
 
-// USD value of one unit of base currency: price when quoted in USD, else 1 (USD base).
-function unitValueUsd(symbol, price) {
-  const [base, quote] = symbol.split('.')[0].split('-');
-  if (quote === 'USD') return price;
-  if (base === 'USD') return 1;
-  throw new Error(`${symbol} has no USD side`);
-}
-
-function floorQty(qty) {
-  const scale = 10 ** QTY_DECIMALS;
-  return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
-}
-
+/**
+ * Read equity and open positions in parallel. Equity must be a positive
+ * finite number before any sizing happens; positions are indexed by symbol
+ * keeping both the numeric quantity (for maths) and the venue's quantity
+ * text (so a flatten can sell exactly what the venue reports holding).
+ */
 async function readAccount(state) {
-  const [account, posList] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
+  const [account, positionList] = await Promise.all([
+    apiRequest(state, '/v1/account'),
+    apiRequest(state, '/v1/positions'),
   ]);
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) {
     throw new Error('Account equity unavailable or non-positive');
   }
-  const positions = new Map(
-    (posList.items ?? []).map((p) => [
-      String(p.symbol),
-      { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0') },
-    ]),
-  );
+  const positions = new Map();
+  for (const position of positionList.items ?? []) {
+    positions.set(String(position.symbol), {
+      quantity: Number(position.qty ?? 0),
+      quantityText: String(position.qty ?? '0'),
+    });
+  }
   return { equity, positions };
 }
 
-async function status(state) {
+/** Status mode: report equity and non-zero positions, place no orders. */
+async function printStatus(state) {
   const { equity, positions } = await readAccount(state);
   console.log(`equity: $${equity.toFixed(2)}`);
-  let any = false;
-  for (const [symbol, pos] of [...positions.entries()].sort()) {
-    if (pos.qty !== 0) { console.log(`position: ${symbol} qty=${pos.qtyText}`); any = true; }
+  let holdingAnything = false;
+  for (const [symbol, position] of [...positions.entries()].sort()) {
+    if (position.quantity !== 0) {
+      console.log(`position: ${symbol} qty=${position.quantityText}`);
+      holdingAnything = true;
+    }
   }
-  if (!any) console.log('positions: none (all cash)');
+  if (!holdingAnything) console.log('positions: none (all cash)');
 }
 
-async function cycle(state) {
+// ---------------------------------------------------------------------------
+// One evaluation cycle.
+// ---------------------------------------------------------------------------
+
+/**
+ * Evaluate every pair once and send at most one order per pair.
+ *
+ * Per pair the flow is: fetch trend (skip pair on feed failure) -> compute
+ * target fraction via risk.mjs -> compare target USD value with current USD
+ * value -> ask the rebalance planner whether the gap trades -> size the
+ * order -> post it -> log the venue's acceptance. A refused order is logged
+ * and the cycle moves on; the next cycle re-evaluates from fresh account
+ * state, which also tops up any partial market fills toward target.
+ *
+ * The drawdown brake is evaluated once per cycle from the peak equity this
+ * process has observed. As documented in risk.mjs it is inert at this
+ * book's gross exposure, but the scale is threaded through sizing anyway so
+ * the protection is real code, not a comment.
+ */
+async function runCycle(state) {
   const { equity, positions } = await readAccount(state);
   const stamp = new Date().toISOString();
-  console.log(`[${stamp}] equity $${equity.toFixed(2)}`);
+  state.peakEquity = Math.max(state.peakEquity ?? equity, equity);
+  const drawdown = drawdownFraction(state.peakEquity, equity);
+  const brakeScale = drawdownBrakeScale(drawdown);
+  console.log(
+    `[${stamp}] equity $${equity.toFixed(2)} peak $${state.peakEquity.toFixed(2)} ` +
+      `drawdown ${(drawdown * 100).toFixed(2)}% brake x${brakeScale}`,
+  );
 
-  for (const { symbol, pair, cap } of UNIVERSE) {
+  const plannedRows = [];
+  let plannedGross = 0;
+
+  for (const { symbol, krakenPair, cap } of UNIVERSE) {
     let trend;
     try {
-      trend = await fetchTrend(pair);
-    } catch (err) {
-      console.error(`[${stamp}] ${symbol} skipped, trend feed failed: ${err.message}`);
+      trend = await fetchTrend(krakenPair);
+    } catch (error) {
+      console.error(`[${stamp}] ${symbol} skipped, trend feed failed: ${error.message}`);
       continue;
     }
-    const frac = targetFraction(cap, trend);
-    const targetNotional = equity * frac;
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    const unit = unitValueUsd(symbol, trend.price);
-    const currentValue = pos.qty * unit;
-    const delta = targetNotional - currentValue;
-    console.log(
-      `[${stamp}] ${symbol} price=${trend.price} ema24=${trend.ema24.toFixed(5)} ` +
-        `ema168=${trend.ema168.toFixed(5)} target=${(frac * 100).toFixed(2)}% ` +
-        `($${targetNotional.toFixed(2)}) current=$${currentValue.toFixed(2)}`,
-    );
-    const flattening = frac === 0 && pos.qty > 0;
-    if (!flattening && Math.abs(delta) < equity * REBALANCE_BAND) continue;
-    if (Math.abs(delta) < 1) continue;
 
-    state.seq += 1;
-    const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
-    let orderRequest;
-    if (delta > 0) {
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'buy',
-        type: 'market',
-        notional: delta.toFixed(2),
-        time_in_force: TIME_IN_FORCE,
-      };
-    } else {
-      const sellQty = frac === 0
-        ? pos.qtyText
-        : floorQty(Math.min(pos.qty, Math.abs(delta) / unit));
-      if (!(Number(sellQty) > 0)) continue;
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'sell',
-        type: 'market',
-        qty: sellQty,
-        time_in_force: TIME_IN_FORCE,
-      };
+    const targetFraction = scaledTargetFraction({
+      cap,
+      price: trend.price,
+      fastEma: trend.fastEma,
+      slowEma: trend.slowEma,
+      brakeScale,
+    });
+    plannedRows.push({ symbol, targetFraction });
+
+    const held = positions.get(symbol) ?? { quantity: 0, quantityText: '0' };
+    const currentValueUsd = positionValueUsd(held.quantity, symbol, trend.price);
+    const targetValueUsd = equity * targetFraction;
+    const deltaUsd = targetValueUsd - currentValueUsd;
+
+    console.log(
+      `[${stamp}] ${symbol} price=${trend.price} ema24=${trend.fastEma.toFixed(5)} ` +
+        `ema168=${trend.slowEma.toFixed(5)} target=${(targetFraction * 100).toFixed(2)}% ` +
+        `($${targetValueUsd.toFixed(2)}) current=$${currentValueUsd.toFixed(2)}`,
+    );
+
+    const decision = rebalanceDecision({
+      equity,
+      deltaUsd,
+      targetFraction,
+      heldQuantity: held.quantity,
+      bandFraction: REBALANCE_BAND_FRACTION,
+    });
+    if (decision.action === 'hold') {
+      plannedGross += targetFraction;
+      continue;
     }
 
+    // Belt-and-braces gross check on buys (caps already guarantee this).
+    if (
+      decision.action === 'buy' &&
+      wouldBreachGross(plannedGross, targetFraction, MAX_GROSS_FRACTION)
+    ) {
+      console.error(`[${stamp}] ${symbol} buy skipped: would breach gross ceiling`);
+      plannedGross += targetFraction;
+      continue;
+    }
+    plannedGross += targetFraction;
+
+    const size = planOrderSize({
+      action: decision.action,
+      deltaUsd,
+      targetFraction,
+      heldQuantity: held.quantity,
+      heldQuantityText: held.quantityText,
+      symbol,
+      price: trend.price,
+    });
+    if (!size) continue;
+
+    state.sequence += 1;
+    const clientOrderId = `mf1.${state.commit8}.${state.sequence}`;
+    const orderRequest = {
+      client_order_id: clientOrderId,
+      symbol,
+      asset_class: ASSET_CLASS,
+      side: decision.action,
+      type: 'market',
+      ...size,
+      time_in_force: TIME_IN_FORCE,
+    };
+
     try {
-      const accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {
+      const accepted = await apiRequest(state, '/v1/orders', {
         method: 'POST',
         body: JSON.stringify(orderRequest),
       });
-      const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
+      const sizeDescription = size.notional ? `$${size.notional}` : size.qty;
       console.log(
-        `[${stamp}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} ` +
-          `order=${accepted.receipt?.order_id ?? ''} status=${accepted.order?.status ?? 'accepted'} ` +
+        `[${stamp}] ${decision.action} ${sizeDescription} ${symbol} (${decision.reason}) ` +
+          `id=${clientOrderId} order=${accepted.receipt?.order_id ?? ''} ` +
+          `status=${accepted.order?.status ?? 'accepted'} ` +
           `filled_qty=${accepted.order?.filled_qty ?? ''}`,
       );
-    } catch (err) {
-      console.error(`[${stamp}] ${symbol} order refused: ${err.message}`);
+    } catch (error) {
+      console.error(`[${stamp}] ${symbol} order refused: ${error.message}`);
     }
   }
+
+  console.log(`[${stamp}] planned exposure: ${exposureSummary(plannedRows)}`);
 }
+
+// ---------------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------------
 
 async function main() {
   const mode = process.argv[2] ?? 'run';
   const baseUrl =
-    process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = requiredEnv(['CT_API_KEY']);
+    process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || DEFAULT_API_BASE;
+  const apiKey = requireEnv(['CT_API_KEY']);
 
   if (mode === 'status') {
-    await status({ baseUrl, apiKey });
+    await printStatus({ baseUrl, apiKey });
     return;
   }
-  if (mode !== 'run') throw new Error(`Unknown mode "${mode}" (expected: run | status)`);
+  if (mode !== 'run') {
+    throw new Error(`Unknown mode "${mode}" (expected: run | status)`);
+  }
 
-  const commit8 = requiredEnv(['RACE_COMMIT8']).toLowerCase();
-  if (!COMMIT8_RE.test(commit8)) {
+  const commit8 = requireEnv(['RACE_COMMIT8']).toLowerCase();
+  if (!COMMIT8_PATTERN.test(commit8)) {
     throw new Error('RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA');
   }
-  const pollSec = Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || 3600);
+  const pollSeconds = Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || 3600);
+  const once = process.env.ONCE === '1';
   const state = {
     baseUrl,
     apiKey,
     commit8,
-    seq: Math.floor(Date.now() / 1000),
+    // Epoch-second seed: a restarted process continues above any sequence a
+    // previous incarnation plausibly reached, so client order ids stay unique.
+    sequence: Math.floor(Date.now() / 1000),
+    peakEquity: null,
   };
+
   console.log(
     `Vji Forex Steady: long-or-flat EUR/GBP/AUD/USD-CAD/USD-CHF, caps 4/4/3/3/3%, ` +
-      `commit8=${commit8}, poll=${pollSec}s${process.env.ONCE === '1' ? ', once' : ''}`,
+      `commit8=${commit8}, poll=${pollSeconds}s${once ? ', once' : ''}`,
   );
-  while (true) {
+
+  for (;;) {
     try {
-      await cycle(state);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
+      await runCycle(state);
+    } catch (error) {
+      // A failed cycle (account read, network) must not kill the loop: log
+      // it and retry next interval. ONCE mode still exits after one attempt.
+      console.error(`[${new Date().toISOString()}] cycle error: ${error.message}`);
     }
-    if (process.env.ONCE === '1') break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
+    if (once) break;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollSeconds * 1000));
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err.message);
+// Run only when invoked directly, so tests can import UNIVERSE/fetchTrend
+// without starting the trading loop.
+const invokedDirectly =
+  process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) {
+  main().catch((error) => {
+    console.error(error.message);
     process.exit(1);
   });
 }
