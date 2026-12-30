@@ -1,0 +1,1 @@
+{"name":"predicted-forex-steady","private":true,"scripts":{"bind":"node bind.mjs","bot":"node bot.mjs","status":"node bot.mjs status"},"type":"module","version":"1.0.0"}
